@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#10201c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Counter">
+<title>Object Counter</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%2310201c'/><path d='M8 8v16M13 8v16M18 8v16M23 8v16M5 21 27 11' stroke='%23ffd23f' stroke-width='2.4' stroke-linecap='round'/></svg>">
+<style>
+  :root {
+    --ground: #10201c; --panel: #182c27; --line: #38524b;
+    --ink: #f1f5ee; --muted: #a9bdb5; --mark: #ffd23f; --mark-ink: #1d1a05;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: var(--ground); color: var(--ink); }
+  body { font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+  .app { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+
+  .stage { position: relative; flex: 1; min-height: 0; background: #08110f; overflow: hidden; }
+  .stage video, .stage img, .stage canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+  }
+  .stage video.mirror { transform: scaleX(-1); }
+  .stage canvas { pointer-events: none; }
+  .welcome {
+    position: absolute; inset: 0; padding: 24px; background: var(--ground); overflow: auto;
+    display: flex; flex-direction: column; justify-content: center; align-items: flex-start; gap: 12px;
+  }
+  .welcome h1 { font-size: 34px; line-height: 1.1; margin: 0; letter-spacing: -.02em; text-wrap: balance; }
+  .welcome p { margin: 0 0 8px; color: var(--muted); max-width: 36ch; }
+  .notice {
+    position: absolute; left: 12px; right: 12px; top: calc(12px + env(safe-area-inset-top));
+    padding: 10px 14px; border-radius: 10px; background: var(--ink); color: var(--ground); font-size: 15px;
+  }
+
+  .panel {
+    flex: none; display: flex; flex-direction: column; gap: 12px; background: var(--panel);
+    padding: 12px 16px calc(14px + env(safe-area-inset-bottom));
+  }
+  .readout { display: flex; align-items: center; gap: 16px; min-height: 72px; }
+  #count { font-size: 68px; line-height: 1; font-weight: 700; letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
+  .detail { min-width: 0; flex: 1; }
+  #hint { color: var(--muted); font-size: 14px; }
+  .chips { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; }
+
+  button { font: inherit; color: inherit; cursor: pointer; min-height: 44px; border-radius: 10px; border: 1px solid var(--line); background: transparent; padding: 0 14px; white-space: nowrap; }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+  button[aria-pressed="true"], .primary { background: var(--mark); border-color: var(--mark); color: var(--mark-ink); font-weight: 600; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .row.three { grid-template-columns: repeat(3, 1fr); }
+  .row button { padding: 0 6px; }
+  .slider { display: flex; align-items: center; gap: 12px; font-size: 15px; }
+  .slider input { flex: 1; min-width: 0; height: 32px; accent-color: var(--mark); }
+
+  @media (orientation: landscape) and (max-height: 560px) {
+    .app { flex-direction: row; }
+    .panel { width: 310px; overflow-y: auto; padding-right: calc(16px + env(safe-area-inset-right)); }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <main class="stage" id="stage">
+    <video id="video" playsinline muted hidden></video>
+    <img id="photo" alt="Photo being counted" hidden>
+    <canvas id="overlay"></canvas>
+    <div class="welcome" id="welcome">
+      <h1>Point. Count.</h1>
+      <p>Counts what your camera sees. Everything runs on this phone, and no pictures are uploaded.</p>
+      <button class="primary" id="start">Start front camera</button>
+      <button id="startPhoto">Count a photo</button>
+    </div>
+    <div class="notice" id="notice" role="alert" hidden></div>
+  </main>
+
+  <section class="panel" aria-label="Counter">
+    <div class="readout">
+      <div id="count" aria-label="Count">–</div>
+      <div class="detail">
+        <div class="chips" id="chips"></div>
+        <div id="hint"></div>
+      </div>
+    </div>
+    <div class="row" role="group" aria-label="What to count">
+      <button id="modeKnown" aria-pressed="true">Everyday things</button>
+      <button id="modeItems" aria-pressed="false">Small items</button>
+    </div>
+    <label class="slider">Sensitivity
+      <input type="range" id="sens" min="0" max="100" value="50">
+    </label>
+    <div class="row three">
+      <button id="flip" disabled>Flip camera</button>
+      <button id="freeze" aria-pressed="false" disabled>Freeze</button>
+      <button id="pick">Photo</button>
+    </div>
+  </section>
+</div>
+<input type="file" id="file" accept="image/*" hidden>
+
+<script type="module">
+const LIB = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const MODEL = "https://storage.googleapis.com/mediapipe-models/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite";
+
+const $ = id => document.getElementById(id);
+const video = $("video"), photo = $("photo"), overlay = $("overlay");
+const ctx = overlay.getContext("2d");
+const work = document.createElement("canvas");
+const wctx = work.getContext("2d", { willReadFrequently: true });
+
+const state = {
+  source: null,          // "camera" | "photo"
+  mode: "known",         // "known" | "items"
+  facing: "user",        // front camera first
+  mirror: false,
+  frozen: false,
+  dirty: true,           // a still picture needs recounting
+  only: null,            // count just this kind of object
+  recent: [],            // last few counts, to steady the number
+};
+let stream = null, detector = null, modelState = "idle";
+
+/* ---------- Recognising everyday things (MediaPipe) ---------- */
+
+async function loadModel() {
+  if (modelState === "loading" || modelState === "ready") return;
+  modelState = "loading";
+  try {
+    const { FilesetResolver, ObjectDetector } = await import(`${LIB}/vision_bundle.mjs`);
+    const files = await FilesetResolver.forVisionTasks(`${LIB}/wasm`);
+    detector = await ObjectDetector.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL, delegate: "CPU" },
+      runningMode: "IMAGE", scoreThreshold: 0.1, maxResults: 100,
+    });
+    modelState = "ready";
+  } catch (err) {
+    console.error(err);
+    modelState = "failed";
+  }
+  reset();
+}
+
+function findKnown(sensitivity) {
+  const min = 0.7 - 0.6 * sensitivity;
+  return detector.detect(work).detections
+    .filter(d => d.categories[0].score >= min)
+    .map(d => ({
+      label: d.categories[0].categoryName,
+      x: d.boundingBox.originX, y: d.boundingBox.originY,
+      w: d.boundingBox.width, h: d.boundingBox.height,
+    }));
+}
+
+/* ---------- Counting separate items on a plain background ---------- */
+
+function findItems(sensitivity) {
+  const W = work.width, H = work.height, N = W * H;
+  const px = wctx.getImageData(0, 0, W, H).data;
+
+  // The background colour is the median colour around the picture's edge.
+  const edge = [[], [], []];
+  const sample = i => { for (let c = 0; c < 3; c++) edge[c].push(px[i * 4 + c]); };
+  for (let x = 0; x < W; x++) { sample(x); sample((H - 1) * W + x); }
+  for (let y = 0; y < H; y++) { sample(y * W); sample(y * W + W - 1); }
+  const bg = edge.map(a => a.sort((p, q) => p - q)[a.length >> 1]);
+
+  // How different is each pixel from the background? Lightly blurred to hide noise.
+  const raw = new Uint8Array(N), diff = new Uint8Array(N);
+  for (let i = 0; i < N; i++) {
+    raw[i] = Math.max(Math.abs(px[i * 4] - bg[0]), Math.abs(px[i * 4 + 1] - bg[1]), Math.abs(px[i * 4 + 2] - bg[2]));
+  }
+  const hist = new Uint32Array(256);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let sum = 0, n = 0;
+    for (let yy = Math.max(0, y - 1); yy <= Math.min(H - 1, y + 1); yy++)
+      for (let xx = Math.max(0, x - 1); xx <= Math.min(W - 1, x + 1); xx++) { sum += raw[yy * W + xx]; n++; }
+    const d = Math.round(sum / n);
+    diff[y * W + x] = d;
+    hist[d]++;
+  }
+  const cut = Math.max(18, otsu(hist, N) * (1.6 - 1.2 * sensitivity));
+
+  // Flood the background in from the edge. Whatever it cannot reach is an item,
+  // so a shiny centre does not split one item into several.
+  const seen = new Uint8Array(N), stack = new Int32Array(N);
+  let top = 0;
+  const pushBg = i => { if (!seen[i] && diff[i] < cut) { seen[i] = 1; stack[top++] = i; } };
+  for (let x = 0; x < W; x++) { pushBg(x); pushBg((H - 1) * W + x); }
+  for (let y = 0; y < H; y++) { pushBg(y * W); pushBg(y * W + W - 1); }
+  while (top) {
+    const i = stack[--top], x = i % W;
+    if (x > 0) pushBg(i - 1);
+    if (x < W - 1) pushBg(i + 1);
+    if (i >= W) pushBg(i - W);
+    if (i < N - W) pushBg(i + W);
+  }
+
+  let found = [];
+  for (let s = 0; s < N; s++) {
+    if (seen[s]) continue;
+    let area = 0, x0 = W, x1 = 0, y0 = H, y1 = 0;
+    seen[s] = 1; stack[top++] = s;
+    while (top) {
+      const i = stack[--top], x = i % W, y = (i / W) | 0;
+      area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+        const j = ny * W + nx;
+        if (!seen[j]) { seen[j] = 1; stack[top++] = j; }
+      }
+    }
+    const cutOff = x0 === 0 || y0 === 0 || x1 === W - 1 || y1 === H - 1;
+    if (!cutOff && area >= N * 0.00015) found.push({ label: "item", area, x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 });
+  }
+  // Ignore specks far smaller than a typical item.
+  const typical = found.map(f => f.area).sort((a, b) => a - b)[found.length >> 1] || 0;
+  return found.filter(f => f.area >= typical * 0.15);
+}
+
+// Otsu's method: the brightness cut that best separates two groups.
+function otsu(hist, total) {
+  let sum = 0, sumB = 0, wB = 0, best = 0, cut = 0;
+  for (let i = 0; i < 256; i++) sum += i * hist[i];
+  for (let i = 0; i < 256; i++) {
+    wB += hist[i];
+    if (!wB) continue;
+    const wF = total - wB;
+    if (!wF) break;
+    sumB += i * hist[i];
+    const gap = sumB / wB - (sum - sumB) / wF, score = wB * wF * gap * gap;
+    if (score > best) { best = score; cut = i; }
+  }
+  return cut;
+}
+
+/* ---------- Main loop ---------- */
+
+function tick() {
+  try { step(); } catch (err) { console.error(err); }
+  setTimeout(() => requestAnimationFrame(tick), 30);
+}
+
+function step() {
+  if (!state.source) return;
+  const live = state.source === "camera" && !state.frozen;
+  if (!live && !state.dirty) return;
+
+  const src = state.source === "camera" ? video : photo;
+  const sw = src.videoWidth || src.naturalWidth, sh = src.videoHeight || src.naturalHeight;
+  if (!sw || (src === video && video.readyState < 2)) return;
+  if (state.mode === "known" && modelState !== "ready") return clearResult();
+
+  const k = Math.min(1, 640 / Math.max(sw, sh));
+  work.width = Math.round(sw * k); work.height = Math.round(sh * k);
+  wctx.drawImage(src, 0, 0, work.width, work.height);
+
+  const sensitivity = $("sens").value / 100;
+  const all = state.mode === "known" ? findKnown(sensitivity) : findItems(sensitivity);
+  const shown = state.only ? all.filter(o => o.label === state.only) : all;
+  state.dirty = false;
+
+  // Live numbers flicker, so show the middle value of the last few counts.
+  state.recent.push(shown.length);
+  if (state.recent.length > (live ? 7 : 1)) state.recent = state.recent.slice(live ? -7 : -1);
+  const steady = [...state.recent].sort((a, b) => a - b)[state.recent.length >> 1];
+
+  draw(shown, sw, sh, k);
+  $("count").textContent = steady;
+  showChips(all);
+  showHint(all.length);
+}
+
+function draw(objects, sw, sh, k) {
+  overlay.width = sw; overlay.height = sh;
+  const fit = Math.min(overlay.clientWidth / sw, overlay.clientHeight / sh) || 1;
+  const u = 1 / fit; // one screen pixel, in picture pixels
+  const mirror = state.source === "camera" && state.mirror;
+  ctx.lineWidth = 2.5 * u;
+  ctx.textBaseline = "middle";
+  // Number items in reading order.
+  const ordered = [...objects].sort((a, b) => (a.y + a.h / 2) - (b.y + b.h / 2));
+  ordered.forEach((o, i) => {
+    const w = o.w / k, h = o.h / k, y = o.y / k;
+    const x = mirror ? sw - o.x / k - w : o.x / k;
+    ctx.strokeStyle = "#ffd23f";
+    ctx.strokeRect(x, y, w, h);
+    const text = state.mode === "known" ? `${i + 1} ${o.label}` : `${i + 1}`;
+    ctx.font = `600 ${13 * u}px system-ui, sans-serif`;
+    const tw = ctx.measureText(text).width + 10 * u, th = 19 * u;
+    const tx = Math.max(0, Math.min(x, sw - tw)), ty = Math.max(0, y - th);
+    ctx.fillStyle = "#ffd23f"; ctx.fillRect(tx, ty, tw, th);
+    ctx.fillStyle = "#1d1a05"; ctx.fillText(text, tx + 5 * u, ty + th / 2);
+  });
+}
+
+let chipKey = "";
+function showChips(all) {
+  const tally = new Map();
+  if (state.mode === "known") {
+    if (state.only) tally.set(state.only, 0);
+    for (const o of all) tally.set(o.label, (tally.get(o.label) || 0) + 1);
+  }
+  const names = [...tally.keys()].sort();
+  const key = names.join("|") + "#" + state.only;
+  if (key !== chipKey) { // rebuild only when the kinds change, so taps are not lost
+    chipKey = key;
+    $("chips").replaceChildren(...names.map(name => {
+      const b = document.createElement("button");
+      b.dataset.name = name;
+      b.setAttribute("aria-pressed", state.only === name);
+      b.onclick = () => { state.only = state.only === name ? null : name; reset(); };
+      return b;
+    }));
+  }
+  for (const b of $("chips").children) b.textContent = `${b.dataset.name} ${tally.get(b.dataset.name)}`;
+}
+
+function showHint(total) {
+  let text = "";
+  if (state.mode === "items") text = "Spread items apart on a plain surface, fully in view. Touching items count as one.";
+  else if (modelState === "loading") text = "Loading recognition. The first time takes a little longer.";
+  else if (modelState === "failed") text = "Recognition didn't load. Check your internet and reload. Small items still works.";
+  else if (state.source && !total) text = "Nothing recognised. Raise the sensitivity, or try Small items.";
+  else if (state.source && !state.only) text = "Tap a name to count only that.";
+  else if (!state.source) text = "People, bottles, cups, phones, fruit, cars and more.";
+  if ($("hint").textContent !== text) $("hint").textContent = text;
+}
+
+function clearResult() {
+  ctx.clearRect(0, 0, overlay.width, overlay.height);
+  $("count").textContent = "–";
+  showChips([]);
+  showHint(0);
+}
+
+function reset() { state.recent = []; state.dirty = true; if (!state.source) showHint(0); }
+
+/* ---------- Camera and photo ---------- */
+
+function notice(text) { $("notice").textContent = text || ""; $("notice").hidden = !text; }
+
+function stopCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  video.srcObject = null;
+}
+
+function setFrozen(on) {
+  state.frozen = on;
+  $("freeze").setAttribute("aria-pressed", on);
+  $("freeze").textContent = on ? "Resume" : "Freeze";
+}
+
+async function startCamera() {
+  notice("");
+  loadModel();
+  if (!navigator.mediaDevices?.getUserMedia) {
+    notice("The camera only works on a secure https:// page. Open the GitHub Pages link in Chrome or Safari.");
+    return;
+  }
+  $("start").disabled = $("flip").disabled = $("freeze").disabled = true;
+  stopCamera();
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: state.facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+    });
+    const track = stream.getVideoTracks()[0];
+    track.onended = () => notice("The camera stopped. Tap Flip camera to start it again.");
+    // Front cameras are shown like a mirror, the way people expect.
+    state.mirror = (track.getSettings().facingMode || state.facing) === "user";
+    video.classList.toggle("mirror", state.mirror);
+    video.srcObject = stream;
+    await video.play();
+    video.hidden = false; photo.hidden = true; $("welcome").hidden = true;
+    state.source = "camera";
+    setFrozen(false);
+    $("freeze").disabled = false;
+    reset();
+  } catch (err) {
+    console.error(err);
+    stopCamera();
+    if (state.source === "camera") { state.source = null; video.hidden = true; $("welcome").hidden = false; clearResult(); }
+    notice({
+      NotAllowedError: "Camera access is blocked. Allow the camera for this site in your browser settings, then try again.",
+      NotFoundError: "No camera was found on this device.",
+      NotReadableError: "Another app is using the camera. Close it, then try again.",
+    }[err.name] || "The camera didn't start. Try again.");
+  }
+  $("start").disabled = $("flip").disabled = false;
+}
+
+$("start").onclick = startCamera;
+$("flip").onclick = () => {
+  // From a photo, or after the camera stops, this returns to the same camera.
+  const running = state.source === "camera" && stream?.getVideoTracks()[0]?.readyState === "live";
+  if (running) state.facing = state.facing === "user" ? "environment" : "user";
+  startCamera();
+};
+$("freeze").onclick = () => {
+  setFrozen(!state.frozen);
+  if (state.frozen) video.pause(); else video.play();
+  reset();
+};
+$("pick").onclick = $("startPhoto").onclick = () => $("file").click();
+$("file").onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = "";
+  if (!file) return;
+  notice("");
+  loadModel();
+  const old = photo.src;
+  photo.src = URL.createObjectURL(file);
+  if (old) URL.revokeObjectURL(old);
+  try { await photo.decode(); } catch { notice("That picture couldn't be opened. Try a JPG or PNG."); return; }
+  stopCamera();
+  setFrozen(false);
+  $("freeze").disabled = true; $("flip").disabled = false;
+  video.hidden = true; photo.hidden = false; $("welcome").hidden = true;
+  state.source = "photo";
+  reset();
+};
+
+function setMode(mode) {
+  state.mode = mode;
+  state.only = null;
+  $("modeKnown").setAttribute("aria-pressed", mode === "known");
+  $("modeItems").setAttribute("aria-pressed", mode === "items");
+  reset();
+}
+$("modeKnown").onclick = () => setMode("known");
+$("modeItems").onclick = () => setMode("items");
+$("sens").oninput = reset;
+window.addEventListener("resize", () => { state.dirty = true; });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && state.source === "camera" && !state.frozen) video.play().catch(() => {});
+});
+
+showHint(0);
+tick();
+</script>
+</body>
+</html>
